@@ -416,7 +416,7 @@ impl<T> Opaque<T> {
     /// `ARef`s may be taken out for `T`.
     pub(crate) unsafe fn as_inner_mut(&mut self) -> &mut T {
         // SAFETY: Our safety contract guarantees we have exclusive access to `T`
-        unsafe { self.ptr.as_mut() }
+        unsafe { &mut *self.get() }
     }
 }
 
