@@ -6,7 +6,7 @@
 
 use crate::{
     bindings,
-    error::{to_result, Result},
+    error::Result,
     prelude::*,
     sync::LockClassKey,
     types::Opaque,
@@ -64,7 +64,8 @@ pub trait RawDmaFence: crate::private::Sealed {
     /// Signal completion of this fence
     fn signal(&self) -> Result {
         // SAFETY: Safe to call on any valid dma_fence object
-        to_result(unsafe { bindings::dma_fence_signal(self.raw()) })
+        unsafe { bindings::dma_fence_signal(self.raw()) };
+        Ok(())
     }
 
     /// Set the error flag on this fence
@@ -243,7 +244,6 @@ impl<T: FenceOps> FenceObject<T> {
     const SIZE: usize = core::mem::size_of::<Self>();
 
     const VTABLE: bindings::dma_fence_ops = bindings::dma_fence_ops {
-        use_64bit_seqno: T::USE_64BIT_SEQNO,
         get_driver_name: Some(get_driver_name_cb::<T>),
         get_timeline_name: Some(get_timeline_name_cb::<T>),
         enable_signaling: if T::HAS_ENABLE_SIGNALING {
@@ -420,12 +420,14 @@ impl FenceContexts {
             return Err(EINVAL);
         }
 
-        // SAFETY: krealloc is always safe to call like this
+        // SAFETY: krealloc_node_align is always safe to call like this.
         let p = unsafe {
-            bindings::krealloc(
+            bindings::krealloc_node_align(
                 core::ptr::null_mut(),
                 FenceObject::<T>::SIZE,
+                core::mem::align_of::<FenceObject<T>>(),
                 bindings::GFP_KERNEL | bindings::__GFP_ZERO,
+                bindings::NUMA_NO_NODE,
             ) as *mut FenceObject<T>
         };
 
@@ -446,13 +448,23 @@ impl FenceContexts {
                     .as_ref()
                     .map_or_else(|| crate::static_lock_class!().as_ptr(), |key| key.as_ptr()),
             );
-            bindings::dma_fence_init(
-                addr_of_mut!((*p).fence),
-                &FenceObject::<T>::VTABLE,
-                addr_of_mut!((*p).lock) as *mut _,
-                self.start + context as u64,
-                seqno,
-            );
+            if T::USE_64BIT_SEQNO {
+                bindings::dma_fence_init64(
+                    addr_of_mut!((*p).fence),
+                    &FenceObject::<T>::VTABLE,
+                    addr_of_mut!((*p).lock) as *mut _,
+                    self.start + context as u64,
+                    seqno,
+                );
+            } else {
+                bindings::dma_fence_init(
+                    addr_of_mut!((*p).fence),
+                    &FenceObject::<T>::VTABLE,
+                    addr_of_mut!((*p).lock) as *mut _,
+                    self.start + context as u64,
+                    seqno,
+                );
+            }
         };
 
         Ok(UniqueFence(p))
