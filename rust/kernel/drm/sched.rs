@@ -176,7 +176,7 @@ pub struct ArmedJob<'a, T: JobImpl>(KBox<Job<T>>, PhantomData<&'a T>);
 
 impl<'a, T: JobImpl> ArmedJob<'a, T> {
     /// Returns the job fences
-    pub fn fences(&self) -> JobFences<'_> {
+    pub fn fences(&mut self) -> JobFences<'_> {
         // SAFETY: s_fence is always a valid drm_sched_fence pointer
         JobFences(unsafe { &mut *self.0.job.s_fence })
     }
@@ -289,6 +289,7 @@ impl<T: JobImpl> Entity<T> {
                 &self.0.as_ref().get_ref().entity as *const _ as *mut _,
                 credits,
                 core::ptr::null_mut(),
+                0,
             )
         })?;
 
@@ -328,6 +329,7 @@ impl<T: JobImpl> Scheduler<T> {
         run_job: Some(run_job_cb::<T>),
         timedout_job: Some(timedout_job_cb::<T>),
         free_job: Some(free_job_cb::<T>),
+        cancel_job: None,
     };
     /// Creates a new DRM Scheduler object
     // TODO: Shared timeout workqueues & scores
