@@ -191,7 +191,8 @@ impl<T: drm::Driver> UnregisteredDevice<T> {
 
         driver_features: drm::driver::FEAT_GEM
             | drm::driver::FEAT_RENDER
-            | drm::driver::FEAT_SYNCOBJ,
+            | drm::driver::FEAT_SYNCOBJ
+            | drm::driver::FEAT_SYNCOBJ_TIMELINE,
         ioctls: T::IOCTLS.as_ptr(),
         num_ioctls: T::IOCTLS.len() as i32,
         fops: &Self::GEM_FOPS,
