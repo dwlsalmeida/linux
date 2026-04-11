@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
-//! Code to wait on GPU events.
+//! Code to wait on CSF responses.
 
 use kernel::{
     new_condvar,
+    new_mutex,
     prelude::*,
     sync::{
         lock::{
@@ -12,45 +13,100 @@ use kernel::{
         },
         Arc,
         CondVar,
-        CondVarTimeoutResult,
         Mutex, //
     },
     time::msecs_to_jiffies, //
 };
 
-/// Creates a new [`Wait`] instance with a call-site-specific lockdep class key.
+/// Creates a new `Wait<T>` instance with call-site-specific lockdep class key.
 ///
-/// Always prefer this macro over [`Wait::new_with_lock`] when the [`Wait`] instance has
-/// unique locking behaviour that could otherwise trigger false-positive lockdep
-/// warnings.
+/// # Usage
+/// - `new_wait!()`                 → creates `Wait<()>`
+/// - `new_wait!(data)`             → creates `Wait<T>` with `data: T`
+/// - `new_wait!(data, "name")`     → creates `Wait<T>` with named lock class
+///
+/// This macro ensures proper per-call-site lock tracking.
+///
+/// The underlying `Wait::new_with_lock()` function should **not** be
+/// used directly; it is only provided to support this macro's expansion.
+///
+/// Always prefer this macro to construct `Wait` object for cases when
+/// the object is expected to have rather unique locking behaviour, that
+/// might otherwise trigger false-positive lockdep warnings.
+/// In other cases, 'Wait::new()' is expected to be used.
+///
+/// ### Example
+/// ```
+/// let wait = new_wait!()?;
+/// let wait = new_wait!(data)?;
+/// let wait = new_wait!(false, "named_lock")?;
+/// ```
 #[macro_export]
 macro_rules! new_wait {
     () => {{
         let lock = new_mutex!(());
         $crate::wait::Wait::new_with_lock(lock)
     }};
+    ($data:expr) => {{
+        let lock = new_mutex!($data);
+        $crate::wait::Wait::new_with_lock(lock)
+    }};
+    ($data:expr, $name:literal) => {{
+        let lock = new_mutex!($data, $name);
+        $crate::wait::Wait::new_with_lock(lock)
+    }};
 }
 
-/// A convenience type to wait for GPU events.
-///
-/// Wraps a [`CondVar`] and [`Mutex`] pair. The mutex synchronizes predicate checks
-/// with wait/wake operations; the condvar provides the sleep/wake mechanism.
 #[pin_data]
-pub(crate) struct Wait {
+/// A convenience type to wait for GPU responses.
+pub(crate) struct Wait<T = ()> {
     /// The actual wait/signal mechanism.
     #[pin]
     cond: CondVar,
-    /// Synchronizes waiters with notifications.
+
+    /// Serializes the waking up process.
+    ///
+    /// All waiters will attempt to reacquire this lock, thereby providing
+    /// mutual exclusion between themselves.
+    ///
+    /// Any other locks can be acquired through the variables captured by the
+    /// closure in [`Self::wait_interruptible_timeout`].
     #[pin]
-    lock: Mutex<()>,
+    lock: Mutex<T>,
 }
 
-impl Wait {
-    /// Creates a new [`Wait`] with a caller-supplied lock instance.
+impl Wait<()> {
+    /// A convenience function to initialize the `Wait` struct.
+    pub(crate) fn new() -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                cond <- new_condvar!(),
+                lock <- new_mutex!(()),
+            }),
+            GFP_KERNEL,
+        )
+    }
+}
+
+impl<T: Unpin> Wait<T> {
+    /// A convenience function to initialize the `Wait` struct.
     ///
-    /// Use [`new_wait!`] instead of calling this directly; the macro ensures a
-    /// per-call-site lockdep class key is registered.
-    pub(crate) fn new_with_lock(lock: impl PinInit<Lock<(), MutexBackend>>) -> Result<Arc<Self>> {
+    /// `data` is automatically protected by the Wait instance.
+    pub(crate) fn new_with_data(data: T) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                cond <- new_condvar!(),
+                lock <- new_mutex!(data),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// A convenience function to initilaize the `Wait` struct
+    /// with provided Lock instance
+    ///
+    /// Use [`new_wait!`] instead.
+    pub(crate) fn new_with_lock(lock: impl PinInit<Lock<T, MutexBackend>>) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 cond <- new_condvar!(),
@@ -60,29 +116,34 @@ impl Wait {
         )
     }
 
-    /// Waits until a GPU event condition is met or the timeout elapses.
+    /// Wait until the GPU responds.
     ///
-    /// Calls `on_woken` before sleeping and after each wakeup. If `on_woken`
-    /// returns [`WaitResult::Retry`], the wait continues; [`WaitResult::Done`]
-    /// returns success.
+    /// This will trigger on all responses and it is up to the caller to react
+    /// using the passed-in closure `on_woken`.
     ///
-    /// `on_woken` is called while the internal wait lock is held, so it must be
-    /// cheap and must not call back into code that can notify this wait object.
-    ///
-    /// Returns [`ETIMEDOUT`] if the deadline is reached without the condition
-    /// becoming true, or [`ERESTARTSYS`] if interrupted by a signal.
-    pub(crate) fn wait_interruptible_timeout<F>(&self, timeout_ms: u32, mut on_woken: F) -> Result
+    /// If the wakeup is spurious, or caused by an unrelated response, return [`WaitResult::Retry`].
+    pub(crate) fn wait_interruptible_timeout<F>(
+        &self,
+        timeout_ms: u32,
+        mut on_woken: F,
+    ) -> Result<()>
     where
-        F: FnMut() -> Result<WaitResult>,
+        F: FnMut(&mut T) -> Result<WaitResult>,
     {
         let mut guard = self.lock.lock();
         let mut remaining_time = msecs_to_jiffies(timeout_ms);
 
         loop {
-            // Check the condition before sleeping to avoid missing a wakeup
-            // that arrived between the caller's last check and acquiring the
-            // lock here.
-            if let WaitResult::Done = on_woken()? {
+            // Before going to sleep, we must give the caller one final opportunity
+            // to check if the condition is true while holding the lock.
+            //
+            // Skipping this step could lead to a race condition where another
+            // thread has already signaled us, but we missed it because we had not
+            // yet gone to sleep.
+            //
+            // With the lock held at this point, such a race condition is no longer
+            // possible.
+            if let WaitResult::Ok = on_woken(&mut guard)? {
                 return Ok(());
             }
 
@@ -90,36 +151,54 @@ impl Wait {
                 .cond
                 .wait_interruptible_timeout(&mut guard, remaining_time)
             {
-                CondVarTimeoutResult::Woken { jiffies } => match on_woken()? {
-                    WaitResult::Done => return Ok(()),
-                    WaitResult::Retry => remaining_time = jiffies,
-                },
-                CondVarTimeoutResult::Timeout => {
-                    // One final check before giving up.
-                    if let WaitResult::Done = on_woken()? {
+                kernel::sync::CondVarTimeoutResult::Woken { jiffies } => {
+                    match on_woken(&mut guard)? {
+                        WaitResult::Ok => return Ok(()),
+                        WaitResult::Retry => {
+                            remaining_time = remaining_time.saturating_sub(jiffies)
+                        }
+                    }
+                }
+                kernel::sync::CondVarTimeoutResult::Timeout => {
+                    // Try one last time before giving up.
+                    if let WaitResult::Ok = on_woken(&mut guard)? {
                         return Ok(());
                     }
                     return Err(ETIMEDOUT);
                 }
-                CondVarTimeoutResult::Signal { .. } => return Err(ERESTARTSYS),
+                kernel::sync::CondVarTimeoutResult::Signal { .. } => return Err(ERESTARTSYS),
             }
         }
     }
 
-    /// Wakes all waiters.
-    ///
-    /// Takes the internal lock so notifications are serialized against waiters
-    /// checking the condition and entering the sleep state.
+    #[expect(dead_code)]
+    pub(crate) fn notify_one(&self) {
+        let _guard = self.lock.lock();
+        self.cond.notify_one();
+    }
+
     pub(crate) fn notify_all(&self) {
         let _guard = self.lock.lock();
         self.cond.notify_all();
     }
+
+    /// Provides mutable access to the data protected by the lock.
+    pub(crate) fn with_locked_data<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut T) -> Result<R>,
+    {
+        let mut data = self.lock.lock();
+        f(&mut data)
+    }
 }
 
 /// The result of a wait operation.
+///
+/// Use [`WaitResult::Ok`] to indicate that the wait was successful.
+///
+/// If the wakeup is spurious, or caused by an unrelated response, use
+/// [`WaitResult::Retry`].
 pub(crate) enum WaitResult {
-    /// The condition was met.
-    Done,
-    /// The wakeup was spurious or for an unrelated event; retry.
+    Ok,
     Retry,
 }

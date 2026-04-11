@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
-//! IRQ handling for the Job IRQ.
+//! The IRQ handling for the Job IRQs.
 //!
-//! The Job IRQ signals events from the MCU, including global interface acknowledgements.
-
-use core::sync::atomic::{
-    AtomicBool,
-    Ordering, //
-};
+//! The Job IRQ controls our interactions with the MCU.
 
 use kernel::{
     c_str,
@@ -20,101 +15,105 @@ use kernel::{
     irq::ThreadedRegistration,
     platform,
     prelude::*,
-    sync::Arc, //
+    sync::{
+        aref::ARef,
+        Arc, //
+    },
 };
 
 use crate::{
     driver::{
         IoMem,
+        TyrDrmDevice,
         TyrIrq,
         TyrIrqTrait, //
     },
-    regs::job_control::{
-        JOB_IRQ_CLEAR,
-        JOB_IRQ_MASK,
-        JOB_IRQ_RAWSTAT,
-        JOB_IRQ_STATUS, //
+    regs::{
+        job_control,
+        JOB_IRQ_GLOBAL_IF, //
     },
     wait::Wait, //
 };
 
-const CSG_IRQ_MASK: u32 = (1u32 << super::MAX_CSG) - 1;
-
 pub(crate) struct JobIrq {
     iomem: Arc<Devres<IoMem>>,
-    fw_ready: Arc<AtomicBool>,
-    ready_wait: Arc<Wait>,
+    event_wait: Arc<Wait>,
+    boot_wait: Arc<Wait>,
 }
 
 pub(crate) fn job_irq_init<'a>(
-    pdev: &'a platform::Device<Bound>,
+    tdev: ARef<TyrDrmDevice>,
+    pdev: &'a platform::Device<kernel::device::Bound>,
     iomem: Arc<Devres<IoMem>>,
-    fw_ready: Arc<AtomicBool>,
-    ready_wait: Arc<Wait>,
+    event_wait: Arc<Wait>,
+    boot_wait: Arc<Wait>,
 ) -> Result<impl PinInit<ThreadedRegistration<TyrIrq<JobIrq>>, Error> + 'a> {
-    let io = iomem.access(pdev.as_ref())?;
-    io.write_reg(
-        JOB_IRQ_MASK::zeroed()
-            .with_const_csg::<CSG_IRQ_MASK>()
-            .with_glb(true),
-    );
-    let job_irq = JobIrq {
+    // SAFETY: pdev is a bound device.
+    let dev = unsafe { pdev.as_ref().as_bound() };
+    let io = iomem.access(dev)?;
+    io.write_reg(job_control::JOB_IRQ_MASK::from_raw(u32::MAX));
+
+    let irq_type = JobIrq {
         iomem: iomem.clone(),
-        fw_ready,
-        ready_wait,
+        event_wait,
+        boot_wait,
     };
 
-    TyrIrq::request(pdev, c_str!("job"), job_irq)
+    TyrIrq::request(pdev, tdev, c_str!("job"), irq_type)
 }
 
 impl TyrIrqTrait for JobIrq {
     fn read_status(&self, dev: &Device<Bound>) -> u32 {
-        match self.iomem.access(dev) {
-            Ok(io) => io.read(JOB_IRQ_STATUS).into_raw(),
-            Err(_) => 0,
+        self.iomem
+            .access(dev)
+            .map(|io| io.read(job_control::JOB_IRQ_STATUS).into_raw())
+            .unwrap_or_default()
+    }
+
+    fn disable_all(&self, dev: &Device<Bound>) {
+        if let Ok(io) = self.iomem.access(dev) {
+            io.write_reg(job_control::JOB_IRQ_MASK::from_raw(0));
         }
     }
 
-    fn clear_mask(&self, dev: &Device<Bound>) {
+    fn reenable(&self, dev: &Device<Bound>) {
         if let Ok(io) = self.iomem.access(dev) {
-            io.write_reg(JOB_IRQ_MASK::zeroed());
-        }
-    }
-
-    fn reenable_mask(&self, dev: &Device<Bound>) {
-        if let Ok(io) = self.iomem.access(dev) {
-            io.write_reg(
-                JOB_IRQ_MASK::zeroed()
-                    .with_const_csg::<CSG_IRQ_MASK>()
-                    .with_glb(true),
-            );
+            io.write_reg(job_control::JOB_IRQ_MASK::from_raw(self.mask()));
         }
     }
 
     fn read_raw_status(&self, dev: &Device<Bound>) -> u32 {
-        match self.iomem.access(dev) {
-            Ok(io) => io.read(JOB_IRQ_RAWSTAT).into_raw(),
-            Err(_) => 0,
-        }
+        self.iomem
+            .access(dev)
+            .map(|io| io.read(job_control::JOB_IRQ_RAWSTAT).into_raw())
+            .unwrap_or_default()
     }
 
     fn clear_status(&self, dev: &Device<Bound>, status: u32) {
         if let Ok(io) = self.iomem.access(dev) {
-            io.write_reg(JOB_IRQ_CLEAR::from_raw(status));
+            io.write_reg(job_control::JOB_IRQ_CLEAR::from_raw(status));
         }
     }
 
     fn mask(&self) -> u32 {
-        JOB_IRQ_MASK::zeroed()
-            .with_const_csg::<CSG_IRQ_MASK>()
-            .with_glb(true)
-            .into_raw()
+        u32::MAX // for now.
     }
 
-    fn handle(&self, status: u32) {
-        if JOB_IRQ_RAWSTAT::from_raw(status).glb() {
-            self.fw_ready.store(true, Ordering::Release);
-            self.ready_wait.notify_all();
-        }
+    fn handle(&self, tdev: &TyrDrmDevice, status: u32) {
+        self.event_wait.notify_all();
+
+        let _ = tdev.fw.with_locked_global_iface(|glb| {
+            if status & JOB_IRQ_GLOBAL_IF != 0 && !glb.booted {
+                glb.booted = true;
+            }
+            Ok(())
+        });
+
+        self.boot_wait.notify_all();
+
+        let _ = tdev.with_locked_scheduler(|sched| {
+            sched.set_events(tdev, status);
+            Ok(())
+        });
     }
 }
