@@ -20,7 +20,10 @@ use kernel::{
         AsBytes,
         FromBytes, //
     },
-    sync::aref::ARef,
+    sync::{
+        aref::ARef,
+        Arc, //
+    },
     uaccess::UserSlice,
     uapi,
     xarray,
@@ -93,7 +96,7 @@ pub(crate) struct TyrDrmFileData {
     group_pool: group::Pool,
 
     /// Heap pools, indexed by VM ID.
-    heap_pools: Pin<KBox<XArray<KBox<heap::Pool>>>>,
+    heap_pools: Pin<KBox<XArray<Arc<heap::Pool>>>>,
 
     /// Reference to the device for cleanup
     tdev: ARef<TyrDrmDevice>,
@@ -688,18 +691,26 @@ impl TyrDrmFileData {
             let guard = xa.lock();
             if guard.get(vm_id).is_none() {
                 drop(guard);
-                let pool = KBox::new(heap::Pool::create(ddev, vm.clone())?, GFP_KERNEL)?;
+                let pool = Arc::new(heap::Pool::create(ddev, vm.clone())?, GFP_KERNEL)?;
                 xa.lock().store(vm_id, pool, GFP_KERNEL)?;
             }
         }
 
-        let guard = xa.lock();
-        let pool = guard.get(vm_id).ok_or(EINVAL)?;
-        let created_context = pool.create_heap_context(ddev, args)?;
+        let (pool, created_context) = {
+            let guard = xa.lock();
+            let pool_ref = guard.get(vm_id).ok_or(EINVAL)?;
+            let created_context = pool_ref.create_heap_context(ddev, args)?;
+            let pool: Arc<heap::Pool> = pool_ref.into();
+            (pool, created_context)
+        };
 
         heapcreate.handle = heapcreate.vm_id << 16 | created_context.context_id as u32;
         heapcreate.tiler_heap_ctx_gpu_va = created_context.context_gpu_va;
         heapcreate.first_heap_chunk_gpu_va = created_context.first_chunk_gpu_va;
+
+        // Link this pool to all groups already bound to the same VM so they
+        // can service TILER_OOM events without going back to the file context.
+        file_inner.group_pool().set_heap_pool_for_vm(&vm, pool);
 
         Ok(0)
     }

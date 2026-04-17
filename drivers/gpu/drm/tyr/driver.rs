@@ -132,6 +132,13 @@ pub(crate) struct TyrDrmDeviceData {
     /// Work item for group updates.
     #[pin]
     pub(crate) group_upd_work: workqueue::Work<TyrDrmDevice, 3>,
+
+    /// Work item for processing TILER_OOM events.
+    ///
+    /// Deferred from the firmware IRQ handler to allow allocating new heap
+    /// chunks in process context (GFP_KERNEL).
+    #[pin]
+    pub(crate) tiler_oom_work: workqueue::Work<TyrDrmDevice, 4>,
 }
 
 // Both `Clk` and `Regulator` do not implement `Send` or `Sync`, but they
@@ -270,6 +277,7 @@ impl platform::Driver for TyrPlatformDriverData {
                 tick_work <- kernel::new_work!("tyr_tick_work"),
                 fw_events_work <- kernel::new_work!("tyr_fw_events_work"),
                 group_upd_work <- kernel::new_work!("tyr_group_upd_work"),
+                tiler_oom_work <- kernel::new_work!("tyr_tiler_oom_work"),
         });
 
         let ddev = Registration::new_foreign_owned(uninit_ddev, pdev.as_ref(), data, 0)?;
