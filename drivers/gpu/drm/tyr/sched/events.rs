@@ -6,8 +6,10 @@
 //! like device idleness, CSG/CS interrupts, fault decoding and etc.
 
 use core::ops::Deref;
+use core::sync::atomic::Ordering;
 
 use kernel::{
+    alloc::KVec,
     dma_fence::RawDmaFence,
     impl_has_work,
     prelude::*,
@@ -30,6 +32,7 @@ use crate::{
         },
         SharedSectionEntry, //
     },
+    heap,
     regs::JOB_IRQ_GLOBAL_IF,
     sched::{
         csg::GroupState,
@@ -44,52 +47,25 @@ use super::{
 };
 
 impl Scheduler {
-    // TODO: this does not work, we need to get the heap pool from the VM
-    // somehow.
     fn process_tiler_oom(
         &mut self,
-        csg: &mut CommandStreamGroup,
+        _csg: &mut CommandStreamGroup,
         csg_id: u32,
         cs_id: u32,
+        data: &TyrDrmDevice,
     ) -> Result {
-        let cs = csg.cs_mut(cs_id as usize).ok_or(EINVAL)?;
-        let output = cs.read_output()?;
-
-        let heap_address = output.heap_address;
-        let vt_start = output.heap_vt_start;
-        let vt_end = output.heap_vt_end;
-        let frag_end = output.heap_frag_end;
-
-        let _renderpasses_in_flight = vt_start.wrapping_sub(frag_end);
-        let _pending_frag_count = vt_end.wrapping_sub(frag_end);
+        let slot = self.csg_slots[csg_id as usize].as_ref().ok_or(EINVAL)?;
 
         pr_info!(
-            "Tiler OOM: heap_addr={:#x}, vt_start={}, vt_end={}, frag_end={}\n",
-            heap_address,
-            vt_start,
-            vt_end,
-            frag_end
+            "Tiler OOM on CSG {} CS {} — deferring to workqueue\n",
+            csg_id,
+            cs_id,
         );
 
-        let slot = self.csg_slots[csg_id as usize].as_ref().ok_or(EINVAL)?;
-        let _vm = slot.group.vm.clone();
+        slot.group.tiler_oom.fetch_or(1 << cs_id, Ordering::Relaxed);
+        let _ = self.wq.enqueue::<_, 4>(ARef::from(data));
 
-        unimplemented!("We can't get the heap pool from the VM yet");
-
-        // let new_chunk_va = 0u64; // <this needs to come from grow_heap_context()
-
-        // let mut input = cs.read_input()?;
-        // input.heap_start = new_chunk_va;
-        // input.heap_end = new_chunk_va;
-        // cs.write_input(input)?;
-
-        // let req = cs.input_request()?;
-        // req.update_reqs(output.ack, cs::constants::CS_TILER_OOM)?;
-
-        // let doorbell = csg.doorbell_request()?;
-        // doorbell.toggle_reqs(1 << cs_id)?;
-
-        // Ok(())
+        Ok(())
     }
 
     pub(crate) fn process_events(&mut self, data: &TyrDrmDevice) -> Result {
@@ -159,7 +135,7 @@ impl Scheduler {
             let cs_id = cs_irqs.trailing_zeros();
             let mask = kernel::bits::bit_u32(cs_id);
 
-            let processed = self.process_cs_irq(csg, csg_id, cs_id)?;
+            let processed = self.process_cs_irq(csg, csg_id, cs_id, data)?;
 
             if processed {
                 ring_cs_db_mask |= mask;
@@ -193,6 +169,7 @@ impl Scheduler {
         csg: &mut CommandStreamGroup,
         csg_id: u32,
         cs_id: u32,
+        data: &TyrDrmDevice,
     ) -> Result<bool> {
         let cs = csg.cs_mut(cs_id as usize).ok_or(EINVAL)?;
 
@@ -219,7 +196,7 @@ impl Scheduler {
         }
 
         if cs_events & cs::constants::CS_TILER_OOM != 0 {
-            self.process_tiler_oom(csg, csg_id, cs_id)?;
+            self.process_tiler_oom(csg, csg_id, cs_id, data)?;
         }
 
         if faulty {
@@ -470,6 +447,145 @@ impl WorkItem<3> for TyrDrmDeviceData {
             }
 
             Ok(())
+        });
+    }
+}
+
+/// Data captured from firmware CS output registers for a pending TILER_OOM
+/// event. Collected under the scheduler + global-interface locks and consumed
+/// in the deferred workqueue handler after allocating a new heap chunk.
+struct PendingOom {
+    group:        Arc<super::group::Group>,
+    csg_id:       usize,
+    cs_id:        u32,
+    /// CS output.ack value captured at OOM time; needed to form the ACK.
+    saved_ack:    u32,
+    heap_address: u64,
+    vt_start:     u32,
+    vt_end:       u32,
+    frag_end:     u32,
+}
+
+impl_has_work! {
+    impl HasWork<TyrDrmDevice, 4> for TyrDrmDeviceData {
+        self.tiler_oom_work
+    }
+}
+
+impl WorkItem<4> for TyrDrmDeviceData {
+    type Pointer = ARef<TyrDrmDevice>;
+
+    fn run(this: Self::Pointer) {
+        let tdev = &*this;
+
+        // Phase 1: collect pending TILER_OOM events and read CS output state.
+        // Both the scheduler lock and global-interface lock are held here.
+        let pending = this.with_locked_scheduler(|sched| {
+            let mut pending: KVec<PendingOom> = KVec::new();
+            tdev.fw.with_locked_global_iface(|glb| {
+                for (csg_id, slot) in sched.csg_slots.iter().enumerate() {
+                    let slot = match slot.as_ref() {
+                        Some(s) => s,
+                        None => continue,
+                    };
+                    let oom_mask = slot.group.tiler_oom.swap(0, Ordering::Relaxed);
+                    if oom_mask == 0 {
+                        continue;
+                    }
+                    for cs_id in 0u32..32 {
+                        if oom_mask & (1 << cs_id) == 0 {
+                            continue;
+                        }
+                        let csg = glb.csg_mut(csg_id).ok_or(EINVAL)?;
+                        let cs = csg.cs_mut(cs_id as usize).ok_or(EINVAL)?;
+                        let output = cs.read_output()?;
+                        pending.push(
+                            PendingOom {
+                                group:        slot.group.clone(),
+                                csg_id,
+                                cs_id,
+                                saved_ack:    output.ack,
+                                heap_address: output.heap_address,
+                                vt_start:     output.heap_vt_start,
+                                vt_end:       output.heap_vt_end,
+                                frag_end:     output.heap_frag_end,
+                            },
+                            GFP_KERNEL,
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(pending)
+        });
+
+        let pending = match pending {
+            Ok(p) => p,
+            Err(e) => {
+                pr_err!("tiler_oom_work: failed to collect OOM events: {:?}\n", e);
+                return;
+            }
+        };
+
+        // Phase 2: allocate new heap chunks outside of any lock (may sleep).
+        let mut chunk_vas: KVec<u64> = KVec::new();
+        for oom in &pending {
+            let va = oom
+                .group
+                .get_heap_pool()
+                .ok_or(EINVAL)
+                .and_then(|pool| {
+                    pool.grow_heap_context(
+                        tdev,
+                        heap::ContextGrowArgs {
+                            heap_gpu_va:            oom.heap_address,
+                            renderpasses_in_flight: oom.vt_start.wrapping_sub(oom.frag_end),
+                            pending_frag_count:     oom.vt_end.wrapping_sub(oom.frag_end),
+                        },
+                    )
+                })
+                .unwrap_or(0); // 0 → FW uses incremental-rendering fallback on ENOMEM
+
+            if chunk_vas.push(va, GFP_KERNEL).is_err() {
+                pr_err!("tiler_oom_work: failed to push chunk VA\n");
+                return;
+            }
+        }
+
+        // Phase 3: write new chunk VAs back into CS inputs and ACK TILER_OOM.
+        // Re-acquire both locks.
+        let _ = this.with_locked_scheduler(|sched| {
+            tdev.fw.with_locked_global_iface(|glb| {
+                for (i, oom) in pending.iter().enumerate() {
+                    // Skip if the group was descheduled while we were allocating.
+                    match sched.csg_slots[oom.csg_id].as_ref() {
+                        Some(slot) if Arc::ptr_eq(&slot.group, &oom.group) => {}
+                        _ => continue,
+                    }
+
+                    let new_chunk_va = chunk_vas[i];
+                    let csg = glb.csg_mut(oom.csg_id).ok_or(EINVAL)?;
+
+                    {
+                        let cs = csg.cs_mut(oom.cs_id as usize).ok_or(EINVAL)?;
+                        let mut input = cs.read_input()?;
+                        input.heap_start = new_chunk_va;
+                        input.heap_end = new_chunk_va;
+                        cs.write_input(input)?;
+                        let req = cs.input_request()?;
+                        req.update_reqs(oom.saved_ack, cs::constants::CS_TILER_OOM)?;
+                    } // cs dropped — CSG borrow released
+
+                    // Ring the CS doorbell to wake the queue.
+                    let doorbell = csg.doorbell_request()?;
+                    doorbell.toggle_reqs(1 << oom.cs_id)?;
+                    drop(doorbell);
+                    drop(csg); // release GLB borrow before ring_csg_doorbell
+
+                    glb.ring_csg_doorbell(oom.csg_id)?;
+                }
+                Ok(())
+            })
         });
     }
 }

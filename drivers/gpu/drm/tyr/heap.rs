@@ -234,9 +234,6 @@ impl Pool {
             return Err(EINVAL);
         }
 
-        // Force 8MB chunks for now, as our TILER_OOM impl does not work.
-        args.chunk_size = SZ_8M;
-
         let mut heap_ctx = KBox::new(
             Context {
                 vm: self.vm.clone(),
@@ -293,9 +290,8 @@ impl Pool {
         guard.remove(context_id)
     }
 
-    #[expect(dead_code)]
     pub(crate) fn grow_heap_context(
-        &mut self,
+        &self,
         tdev: &TyrDrmDevice,
         args: ContextGrowArgs,
     ) -> Result<u64> {
@@ -308,11 +304,11 @@ impl Pool {
         let mut guard = xa.lock();
         let heap_ctx = guard.get_mut(index as usize).ok_or(EINVAL)?;
 
-        // if args.renderpasses_in_flight > heap_ctx.target_in_flight
-        //     || heap_ctx.chunks.len() >= heap_ctx.max_chunks as usize
-        // {
-        //     return Err(ENOMEM);
-        // }
+        if args.renderpasses_in_flight > heap_ctx.target_in_flight
+            || heap_ctx.chunks.len() >= heap_ctx.max_chunks as usize
+        {
+            return Err(ENOMEM);
+        }
 
         heap_ctx.alloc_chunk(tdev)?;
 

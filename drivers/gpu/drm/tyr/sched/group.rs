@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::AtomicUsize;
 
 use kernel::{
@@ -25,6 +26,7 @@ use crate::{
         SyncOp,
         TyrDrmFile, //
     },
+    heap,
     fw::{
         global::csg::{
             self,
@@ -138,6 +140,17 @@ pub(crate) struct Group {
 
     /// The group's priority.
     pub(super) priority: Priority,
+
+    /// Bitmask of CS IDs that have a pending TILER_OOM event awaiting
+    /// response from the OOM work handler.
+    pub(super) tiler_oom: AtomicU32,
+
+    /// The heap pool shared with this group's VM.
+    ///
+    /// Set after group creation when `TILER_HEAP_CREATE` is called for the
+    /// same VM. `None` until then (or if no heap is ever created).
+    #[pin]
+    pub(super) heap_pool: Mutex<Option<Arc<heap::Pool>>>,
 }
 
 impl Group {
@@ -238,6 +251,8 @@ impl Group {
                 suspend_buf,
                 protm_suspend_buf,
                 priority,
+                tiler_oom: AtomicU32::new(0),
+                heap_pool <- new_mutex!(None),
             }),
             GFP_KERNEL,
         )
@@ -266,6 +281,19 @@ impl Group {
     {
         let mut inner = self.inner.lock();
         f(&mut inner)
+    }
+
+    /// Set the heap pool associated with this group's VM.
+    ///
+    /// Called from `heap_create` once a pool has been created (or found) for
+    /// the group's VM ID.
+    pub(crate) fn set_heap_pool(&self, pool: Arc<heap::Pool>) {
+        *self.heap_pool.lock() = Some(pool);
+    }
+
+    /// Get a clone of the heap pool, if one has been set.
+    pub(super) fn get_heap_pool(&self) -> Option<Arc<heap::Pool>> {
+        self.heap_pool.lock().clone()
     }
 
     pub(super) fn submit(
@@ -441,6 +469,27 @@ impl Pool {
         let guard = xa.lock();
         let group = guard.get(index)?;
         Some(group.into())
+    }
+
+    /// Set the heap pool on all groups that use the given VM.
+    ///
+    /// Called from `heap_create` when a pool is created for a VM, so that
+    /// any groups already bound to that VM can respond to TILER_OOM events.
+    pub(crate) fn set_heap_pool_for_vm(
+        self: Pin<&Self>,
+        vm: &Arc<Vm>,
+        pool: Arc<heap::Pool>,
+    ) {
+        let max_index = self.free_index.load(core::sync::atomic::Ordering::Relaxed);
+        let xa = self.xa.as_ref();
+        let guard = xa.lock();
+        for index in 1..max_index {
+            if let Some(group) = guard.get(index) {
+                if Arc::ptr_eq(&group.vm, vm) {
+                    group.set_heap_pool(pool.clone());
+                }
+            }
+        }
     }
 
     pub(crate) fn destroy_group(self: Pin<&Self>, tdev: &TyrDrmDevice, index: usize) -> Result {
