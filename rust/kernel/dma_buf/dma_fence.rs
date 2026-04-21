@@ -10,7 +10,13 @@
 //!
 //! C header: [`include/linux/dma-fence.h`](srctree/include/linux/dma-fence.h)
 
-use core::ptr::NonNull;
+use core::{
+    ptr::NonNull,
+    sync::atomic::{
+        AtomicU64,
+        Ordering, //
+    }, //
+};
 
 use crate::{
     bindings,
@@ -24,7 +30,10 @@ use crate::{
         AlwaysRefCounted, //
     },
     time::Jiffies,
-    types::Opaque,
+    types::{
+        NotThreadSafe,
+        Opaque, //
+    },
 };
 
 /// The return type of [`PublicDmaFence::wait_timeout`].
@@ -34,6 +43,42 @@ pub enum FenceWaitResult {
     Signaled,
     /// The timeout elapsed before the fence was signaled.
     TimedOut,
+}
+
+/// A wrapper around a `dma_fence_chain` object.
+///
+/// # Invariants
+///
+/// - `ptr` is a valid, non-null pointer to a dma_fence_chain which we own.
+pub struct FenceChain {
+    ptr: NonNull<bindings::dma_fence_chain>,
+}
+
+impl FenceChain {
+    /// Create a new DmaFenceChain object.
+    pub fn new() -> Result<Self> {
+        // SAFETY: This function is safe to call and takes no arguments.
+        let ptr = unsafe { bindings::dma_fence_chain_alloc() };
+
+        let ptr = NonNull::new(ptr).ok_or(ENOMEM)?;
+        Ok(FenceChain { ptr })
+    }
+
+    /// Convert the DmaFenceChain into the underlying raw pointer.
+    ///
+    /// This assumes the caller will take ownership of the object.
+    pub(crate) fn into_raw(self) -> *mut bindings::dma_fence_chain {
+        let ptr = self.ptr.as_ptr();
+        core::mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for FenceChain {
+    fn drop(&mut self) {
+        // SAFETY: We own this dma_fence_chain.
+        unsafe { bindings::dma_fence_chain_free(self.ptr.as_ptr()) };
+    }
 }
 
 /// A public DMA fence reference.
@@ -178,5 +223,79 @@ impl PublicDmaFence {
     pub fn seqno(&self) -> u64 {
         // SAFETY: The pointer is valid per the type invariant.
         unsafe { (*self.inner.get()).seqno }
+    }
+}
+
+/// A DMA fence context plus a monotonically increasing sequence number.
+///
+/// # Invariants
+///
+/// - `ctx` is a valid DMA fence context allocated via `dma_fence_context_alloc`.
+/// - `seqno` is monotonically increasing.
+pub struct DmaFenceContext {
+    ctx: u64,
+    seqno: AtomicU64,
+}
+
+impl DmaFenceContext {
+    /// Allocate a new DMA fence context.
+    pub fn new(initial_seqno: u64) -> Self {
+        // SAFETY: dma_fence_context_alloc is always safe to call.
+        let ctx = unsafe { bindings::dma_fence_context_alloc(1) };
+        Self {
+            ctx,
+            seqno: AtomicU64::new(initial_seqno),
+        }
+    }
+
+    /// Claim the next sequence number.
+    pub fn next_seqno(&self) -> (u64, u64) {
+        let seqno = self.seqno.fetch_add(1, Ordering::Relaxed) + 1;
+        (self.ctx, seqno)
+    }
+
+    /// Return the context ID.
+    pub fn ctx(&self) -> u64 {
+        self.ctx
+    }
+
+    /// Return the last allocated sequence number.
+    pub fn last_seqno(&self) -> u64 {
+        self.seqno.load(Ordering::Relaxed)
+    }
+}
+
+/// DMA fence signalling guard used to annotate a section of code responsible
+/// for signaling `dma_fence` objects.
+pub struct DmaFenceSignallingAnnotation {
+    /// The cookie returned by `dma_fence_begin_signalling()`.
+    ///
+    /// This is passed back to `dma_fence_end_signalling()` on drop.
+    cookie: bool,
+
+    /// Used to make sure the object is `!Send`.
+    _not_send: NotThreadSafe,
+}
+
+impl DmaFenceSignallingAnnotation {
+    /// Return a [`DmaFenceSignallingAnnotation`] object.
+    ///
+    /// The DMA-signalling section starts when `DmaFenceSignallingAnnotation::new()`
+    /// is called and stops when this object is dropped.
+    pub fn new() -> Self {
+        Self {
+            // SAFETY: We guarantee that a matching
+            // `dma_fence_end_signalling()` call exists in the drop()
+            // implementation, so that we never keep lockdep in a dangling state.
+            cookie: unsafe { bindings::dma_fence_begin_signalling() },
+            _not_send: NotThreadSafe,
+        }
+    }
+}
+
+impl Drop for DmaFenceSignallingAnnotation {
+    fn drop(&mut self) {
+        // SAFETY: The cookie was returned by `dma_fence_begin_signalling()`.
+        unsafe { bindings::dma_fence_end_signalling(self.cookie) };
     }
 }
