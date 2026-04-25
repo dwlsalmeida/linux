@@ -7,7 +7,7 @@ use kernel::{
         self,
         drm_gpuvm_exec, //
     },
-    dma_fence::RawDmaFence,
+    dma_buf::dma_fence::PublicDmaFence,
     drm::gpuvm::{
         DriverGpuVm,
         GpuVm, //
@@ -59,7 +59,7 @@ impl<'a, T: DriverGpuVm> ExecToken<'a, T> {
     /// Adds a fence to the private and external buffer object reservations.
     pub(crate) fn resv_add_fence(
         &mut self,
-        fence: &dyn RawDmaFence,
+        fence: &PublicDmaFence,
         private_usage: u32,
         extobj_usage: u32,
     ) {

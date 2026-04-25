@@ -17,6 +17,7 @@ use core::{
 
 use kernel::{
     c_str,
+    dma_buf::dma_fence::DmaFenceWorkqueue,
     device::{
         Bound,
         Device, //
@@ -36,7 +37,13 @@ use kernel::{
             OpUnmapped,
             UniqueRefGpuVm, //
         },
-        sched,
+        job_queue::{
+            JobQueue,
+            PipelineBuilder,
+            StageAdvance,
+            StageContext,
+            StageOps, //
+        },
         DeviceContext, //
     },
     impl_flags,
@@ -60,6 +67,10 @@ use kernel::{
         Mutex, //
     },
     uapi, //
+    time::{
+        msecs_to_jiffies,
+        Jiffies, //
+    }, //
 };
 
 use crate::{
@@ -371,10 +382,24 @@ impl Drop for PtUpdateContext<'_> {
 /// and associated types for buffer objects, virtual addresses, and contexts.
 pub(crate) struct GpuVmData {}
 
-/// Scheduler context for async VM bind operations.
-struct VmBindCtx {
-    scheduler: sched::Scheduler<VmBindJob>,
-    entity: sched::Entity<VmBindJob>,
+const VM_BIND_TIMEOUT_MS: u32 = 5000;
+
+struct VmBindTimeoutStage {
+    timeout: Jiffies,
+}
+
+impl StageOps<bind_job::VmBindJobHandler> for VmBindTimeoutStage {
+    fn process(&self, ctx: &StageContext<'_, bind_job::VmBindJobHandler>) -> StageAdvance {
+        if ctx.submit_fence.is_signaled() {
+            return StageAdvance::Advance;
+        }
+        let elapsed = msecs_to_jiffies(ctx.stage_elapsed().as_millis().max(0) as u32);
+        if elapsed >= self.timeout {
+            pr_err!("Async VM bind job {} timed out\n", ctx.counter);
+            return StageAdvance::TimedOut(ETIMEDOUT);
+        }
+        StageAdvance::WaitFor(self.timeout - elapsed)
+    }
 }
 
 /// GPU virtual address space.
@@ -405,9 +430,8 @@ pub(crate) struct Vm {
     ///
     /// Once set, the VM cannot accept new operations and should be destroyed.
     unusable: AtomicBool,
-    /// Scheduler context for async VM bind operations.
-    #[pin]
-    bind_ctx: Mutex<VmBindCtx>,
+    /// Job queue for async VM bind operations.
+    pub(crate) job_queue: JobQueue<bind_job::VmBindJobHandler>,
 }
 
 impl Vm {
@@ -421,6 +445,7 @@ impl Vm {
         mmu: ArcBorrow<'_, Mmu>,
         gpu_info: &GpuInfo,
         kernel_va_range: Range<u64>,
+        wq: Arc<DmaFenceWorkqueue>,
     ) -> Result<Arc<Vm>> {
         let mmu_features = MMU_FEATURES::from_raw(gpu_info.mmu_features);
         let va_bits = mmu_features.va_bits().get();
@@ -455,16 +480,15 @@ impl Vm {
             GFP_KERNEL,
         )?;
 
-        let bind_scheduler = sched::Scheduler::new(
-            ddev.as_ref(),
-            1,
-            1,
-            1,
-            1000,
-            c_str!("tyr_vm"),
+        let pipeline = PipelineBuilder::new().add_stage(VmBindTimeoutStage {
+            timeout: msecs_to_jiffies(VM_BIND_TIMEOUT_MS),
+        })?;
+        let job_queue = JobQueue::new(
+            bind_job::VmBindJobHandler::new(),
+            wq.clone(),
+            wq,
+            pipeline,
         )?;
-        let bind_entity =
-            sched::Entity::new(&bind_scheduler, sched::Priority::Low)?;
 
         let vm = Arc::pin_init(
             pin_init!(Self{
@@ -477,10 +501,7 @@ impl Vm {
                 kernel_va,
                 kernel_reservations <- new_mutex!(KVec::new()),
                 unusable: AtomicBool::new(false),
-                bind_ctx <- new_mutex!(VmBindCtx {
-                    scheduler: bind_scheduler,
-                    entity: bind_entity,
-                }),
+                job_queue,
             }),
             GFP_KERNEL,
         )?;
@@ -507,35 +528,25 @@ impl Vm {
         self.unusable.store(true, Ordering::Relaxed);
     }
 
-    /// Execute a function with the VM bind entity locked.
-    pub(crate) fn with_bind_entity<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&mut sched::Entity<VmBindJob>) -> Result<R>,
-    {
-        let mut ctx = self.bind_ctx.lock();
-        f(&mut ctx.entity)
-    }
-
-    /// Prepare the VM for execution and lock the bind entity.
+    /// Prepare the VM for execution and provide access to the bind job queue.
     ///
-    /// Acquires the GPUVM exec lock (reserving `num_slots` fence slots) and
-    /// the bind context mutex, then calls the provided closure with both a
-    /// [`PreparedVm`] and the bind [`Entity`].
-    pub(crate) fn with_prepared_vm_and_bind_entity<F, R>(
+    /// Acquires the GPUVM exec lock (reserving `num_slots` fence slots) then
+    /// calls the provided closure with a [`PreparedVm`] and the bind
+    /// [`JobQueue`].
+    pub(crate) fn with_prepared_vm_and_job_queue<F, R>(
         &self,
         num_slots: u32,
         f: F,
     ) -> Result<R>
     where
-        F: FnOnce(&mut PreparedVm<'_>, &mut sched::Entity<VmBindJob>) -> Result<R>,
+        F: FnOnce(PreparedVm<'_>, &JobQueue<bind_job::VmBindJobHandler>) -> Result<R>,
     {
         let exec_token = exec::ExecToken::prepare(&self.gpuvm, num_slots)?;
-        let mut prepared_vm = PreparedVm {
+        let prepared_vm = PreparedVm {
             exec_token,
             num_slots,
         };
-        let mut ctx = self.bind_ctx.lock();
-        f(&mut prepared_vm, &mut ctx.entity)
+        f(prepared_vm, &self.job_queue)
     }
 
     /// Deactivate the VM by evicting it from its address space slot.
@@ -1011,7 +1022,7 @@ impl<'a> PreparedVm<'a> {
     /// Add a fence to the private and external buffer object reservations.
     pub(crate) fn resv_add_fence(
         &mut self,
-        fence: &impl kernel::dma_fence::RawDmaFence,
+        fence: &kernel::dma_buf::dma_fence::PublicDmaFence,
         private_usage: u32,
         extobj_usage: u32,
     ) {

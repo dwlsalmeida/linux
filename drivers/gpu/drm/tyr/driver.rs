@@ -53,6 +53,8 @@ use kernel::{
     time,
     workqueue, //
 };
+use kernel::dma_buf::dma_fence::DmaFenceWorkqueue;
+use kernel::workqueue::WqFlags;
 
 use crate::{
     file::TyrDrmFileData,
@@ -114,6 +116,9 @@ pub(crate) struct TyrDrmDeviceData {
     /// The scheduler logic.
     #[pin]
     sched: Mutex<SchedulerState>,
+
+    /// Shared workqueue for all GPU job submit fences and VM bind fences.
+    pub(crate) wq: Arc<DmaFenceWorkqueue>,
 
     pub(crate) reset_wq: &'static workqueue::Queue,
 
@@ -254,6 +259,11 @@ impl platform::Driver for TyrPlatformDriverData {
         let fw_event_wait = firmware.event_wait.clone();
         let irq_iomem = iomem.clone();
 
+        let job_wq = Arc::new(
+            DmaFenceWorkqueue::new(c_str!("tyr-job"), WqFlags::UNBOUND, 0)?,
+            GFP_KERNEL,
+        )?;
+
         let data = try_pin_init!(TyrDrmDeviceData {
                 pdev: platform.clone(),
                 fw: firmware,
@@ -272,6 +282,7 @@ impl platform::Driver for TyrPlatformDriverData {
                 iomem: iomem.clone(),
                 mmio_phys_addr,
                 sched <- new_mutex!(SchedulerState::Disabled),
+                wq: job_wq,
                 reset_wq: workqueue::system_unbound(),
                 ping_work <- kernel::new_delayed_work!("tyr_ping_work"),
                 tick_work <- kernel::new_work!("tyr_tick_work"),

@@ -5,7 +5,18 @@
 use core::ops::Range;
 
 use kernel::{
-    drm::sched::JobImpl,
+    c_str,
+    dma_buf::dma_fence::{
+        DmaFenceWorkqueue,
+        DriverDmaFence,
+        DriverDmaFenceOps,
+        Published, //
+    },
+    drm::job_queue::{
+        JobRef,
+        QueueOps,
+        SubmitResult, //
+    },
     prelude::*,
     sync::{
         aref::ARef,
@@ -17,6 +28,21 @@ use crate::vm::{
     Vm,
     VmMapFlags, //
 };
+
+/// Driver data for VM bind submit fences.
+#[derive(Default)]
+pub(crate) struct VmBindFenceData;
+
+#[vtable]
+impl DriverDmaFenceOps for VmBindFenceData {
+    fn driver_name(&self) -> &'static CStr {
+        c_str!("tyr")
+    }
+
+    fn timeline_name(&self) -> &'static CStr {
+        c_str!("tyr_vm_bind")
+    }
+}
 
 /// VM operation types for asynchronous VM bind.
 pub(crate) enum VmOperation {
@@ -46,9 +72,33 @@ impl VmBindJob {
     }
 }
 
-impl JobImpl for VmBindJob {
-    fn run(job: &mut kernel::drm::sched::Job<Self>) -> Result<Option<kernel::dma_fence::Fence>> {
-        let result = match &job.operation {
+// SAFETY: VmBindJob contains Arc<Vm> and ARef<Bo> which are Send+Sync.
+unsafe impl Send for VmBindJob {}
+// SAFETY: See above.
+unsafe impl Sync for VmBindJob {}
+
+/// Zero-sized handler for VM bind jobs.
+pub(crate) struct VmBindJobHandler;
+
+impl VmBindJobHandler {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl QueueOps for VmBindJobHandler {
+    type Job = VmBindJob;
+    type FenceData = VmBindFenceData;
+
+    fn submit(
+        &self,
+        job: &JobRef<'_, VmBindJob>,
+        fence: DriverDmaFence<VmBindFenceData, Published>,
+        _wq: &DmaFenceWorkqueue,
+    ) -> kernel::error::Result<SubmitResult<VmBindFenceData>> {
+        let j = job.job;
+
+        let result = match &j.operation {
             VmOperation::Map {
                 va_range,
                 bo,
@@ -56,24 +106,26 @@ impl JobImpl for VmBindJob {
                 flags,
             } => {
                 let size = va_range.end - va_range.start;
-                job.vm.map_bo_range(&bo, *bo_offset, size, va_range.start, *flags)
+                j.vm.map_bo_range(bo, *bo_offset, size, va_range.start, *flags)
             }
             VmOperation::Unmap { va_range } => {
                 let size = va_range.end - va_range.start;
-                job.vm.unmap_range(va_range.start, size)
+                j.vm.unmap_range(va_range.start, size)
             }
         };
 
         if let Err(ref e) = result {
-            pr_err!("Async VM bind operation failed, marking VM as unusable: {:?}\n", e);
-            job.vm.mark_unusable();
+            pr_err!(
+                "Async VM bind operation failed, marking VM as unusable: {:?}\n",
+                e
+            );
+            j.vm.mark_unusable();
         }
 
-        result.map(|_| None)
-    }
-
-    fn timed_out(_job: &mut kernel::drm::sched::Job<Self>) -> kernel::drm::sched::Status {
-        pr_info!("Async VM bind job timed out\n");
-        kernel::drm::sched::Status::NoDevice
+        // Signal the fence immediately with the operation result.
+        // VM bind jobs are synchronous within submit(); there is no hardware
+        // completion event to wait for.
+        fence.signal(result.map(|_| ()));
+        Ok(SubmitResult::Submitted)
     }
 }

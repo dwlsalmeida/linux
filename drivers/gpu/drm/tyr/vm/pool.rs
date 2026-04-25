@@ -46,6 +46,7 @@ impl Pool {
             tdev.mmu.as_arc_borrow(),
             &tdev.gpu_info,
             kernel_va_range,
+            tdev.wq.clone(),
         )?;
 
         let index = self

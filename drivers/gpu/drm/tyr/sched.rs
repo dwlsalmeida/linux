@@ -4,7 +4,6 @@ use kernel::{
     bits::checked_bit_u32,
     bits::genmask_u32,
     c_str,
-    dma_fence::UserFence,
     drm::gem::BaseObject,
     io::Io,
     kvec,
@@ -114,12 +113,8 @@ pub(crate) struct Scheduler {
     #[expect(dead_code)]
     sb_slot_count: u32,
 
-    /// Workqueue used by our internal scheduler logic and by the
-    /// [`drm::Scheduler`].
-    ///
-    /// Used for the scheduler tick, group update or other kinds of FW event
-    /// processing that cannot be handled in the threaded interrupt path. Also
-    /// passed to the scheduler instances embedded in our queues.
+    /// Workqueue used for the scheduler tick, group update or other kinds of FW event
+    /// processing that cannot be handled in the threaded interrupt path.
     wq: &'static workqueue::Queue,
 
     /// When the next tick should occur.
@@ -479,7 +474,7 @@ impl Scheduler {
             let Some(s) = slot else { continue };
 
             let has_idle_queues = s.group.with_locked_inner(|inner| {
-                Ok(inner.queues.iter().all(|q| q.in_flight_jobs.is_empty()))
+                Ok(inner.queues.iter().all(|q| q.pending_submit_fences.is_empty()))
             })?;
 
             if has_idle_queues {
@@ -583,8 +578,9 @@ impl Scheduler {
         group: Arc<Group>,
         queue_submits: KVec<QueueSubmit>,
         file: &TyrDrmFile,
-    ) -> Result<KVec<UserFence<job::Fence>>> {
-        group.submit(syncs, queue_submits, file)
+    ) -> Result {
+        group.submit(syncs, queue_submits, file)?;
+        Ok(())
     }
 }
 

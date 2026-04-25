@@ -10,7 +10,7 @@ use core::sync::atomic::Ordering;
 
 use kernel::{
     alloc::KVec,
-    dma_fence::RawDmaFence,
+    dma_buf::dma_fence::DmaFenceSignallingAnnotation,
     impl_has_work,
     prelude::*,
     sync::{
@@ -208,18 +208,10 @@ impl Scheduler {
                 .ok_or(EINVAL)?
                 .group
                 .with_locked_inner(|inner| {
-                    for job_fence in &inner.queues[cs_id as usize].in_flight_jobs {
-                        // Just mark everything in flight as failed.
-                        //
-                        // This is not exactly the right thing to do, but while
-                        // the driver is being developed, this will let us at
-                        // least signal all fences, even if we have errored out.
-                        //
-                        // Also, there is no error recovery for now. If we have
-                        // failed, we just want to stop everything and further
-                        // debug the driver code.
-                        job_fence.set_error(EINVAL);
-                        job_fence.signal()?;
+                    let queue = &mut inner.queues[cs_id as usize];
+                    {
+                        let _ann = DmaFenceSignallingAnnotation::new();
+                        queue.signal_submit_fences_up_to(u64::MAX, Err(EINVAL));
                     }
 
                     // Let's also mark this group as destroyed just so we don't
@@ -242,7 +234,6 @@ impl Scheduler {
     }
 
     fn update_group(&mut self, group: Arc<Group>, _data: &TyrDrmDevice) -> Result {
-        let mut no_in_flight_jobs = true;
         let mut csg_id = None;
 
         // TODO: we need to annotate this function with the dma signalling token.
@@ -253,22 +244,10 @@ impl Scheduler {
                 let sync_offset = queue_idx * core::mem::size_of::<syncs::SyncObj64b>();
                 let sync_obj = syncs::SyncObj64b::read(&mut inner.syncobjs, sync_offset)?;
 
-                // TODO: this has to be moved somewhere else. It should probably
-                // be in TyrDrmDeviceData, or anywhere else we can easily access from
-                // here. It should also be protected by a SpinLock instead,
-                // because we cannot sleep in the signalling path.
-                let mut res = Ok(());
-                queue.in_flight_jobs.retain(|fence| {
-                    if sync_obj.seqno < fence.seqno() {
-                        return true;
-                    }
-
-                    res = fence.signal();
-                    false
-                });
-                res?;
-
-                no_in_flight_jobs &= queue.in_flight_jobs.is_empty();
+                {
+                    let _ann = DmaFenceSignallingAnnotation::new();
+                    queue.signal_submit_fences_up_to(sync_obj.seqno, Ok(()));
+                }
             }
 
             Ok(())
