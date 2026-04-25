@@ -1,20 +1,42 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
+use core::sync::atomic::Ordering;
+
 use kernel::{
     bits::genmask_u64,
     c_str,
-    dma_fence,
-    dma_fence::{
-        FenceObject,
-        FenceOps, //
+    dma_buf::dma_fence::{
+        DmaFenceWorkqueue,
+        DriverDmaFence,
+        DriverDmaFenceOps,
+        Published, //
     },
-    drm::sched::JobImpl,
+    drm::job_queue::{
+        JobRef,
+        QueueOps,
+        SubmitResult, //
+    },
     kvec,
     prelude::*,
     sync::Arc, //
 };
 
 use crate::sched::group::Group;
+
+/// Driver data for GPU job submit fences.
+#[derive(Default)]
+pub(crate) struct TyrJobFenceData;
+
+#[vtable]
+impl DriverDmaFenceOps for TyrJobFenceData {
+    fn driver_name(&self) -> &'static CStr {
+        c_str!("tyr")
+    }
+
+    fn timeline_name(&self) -> &'static CStr {
+        c_str!("tyr_sched")
+    }
+}
 
 pub(crate) struct Job {
     /// The group whose queue this job will be pushed to.
@@ -31,12 +53,6 @@ pub(crate) struct Job {
 
     latest_flush: u32,
 
-    /// The position of the job in the ringbuffer, if any.
-    ringbuf_pos: Option<RingBufferPosition>,
-
-    /// The fence to signal when the job is done.
-    done_fence: dma_fence::UserFence<Fence>,
-
     /// The address of the sync object for the queue.
     ///
     /// This is here for convenience, so it's ready to be consumed in the run
@@ -48,7 +64,6 @@ impl Job {
     pub(crate) fn create(
         qsubmit: crate::file::QueueSubmit,
         group: Arc<Group>,
-        done_fence: dma_fence::UserFence<Fence>,
         sync_addr: u64,
     ) -> Result<Self> {
         if qsubmit.pad != 0 {
@@ -72,8 +87,6 @@ impl Job {
             stream_addr: qsubmit.stream_addr,
             stream_size: qsubmit.stream_size,
             latest_flush: qsubmit.latest_flush,
-            ringbuf_pos: None,
-            done_fence,
             sync_addr,
         })
     }
@@ -81,11 +94,15 @@ impl Job {
     pub(crate) fn queue_idx(&self) -> usize {
         self.queue_idx
     }
-}
 
-impl JobImpl for Job {
-    // This is in the dma signalling path. Do _not_ allocate here.
-    fn run(job: &mut kernel::drm::sched::Job<Self>) -> Result<Option<kernel::dma_fence::Fence>> {
+    /// Submit this job to hardware, taking ownership of the submit fence.
+    ///
+    /// The fence is stored on the queue and signaled when the firmware's
+    /// SYNC_ADD64 instruction fires for this job's seqno.
+    fn submit_to_hw_with_fence(
+        &self,
+        fence: DriverDmaFence<TyrJobFenceData, Published>,
+    ) -> Result<SubmitResult<TyrJobFenceData>> {
         // TODO: use a fixed-size array instead.
         let mut instrs = kvec![];
 
@@ -96,7 +113,7 @@ impl JobImpl for Job {
 
         let opcode = 2; // MOV32
         let latest_flush_regnum = val_reg;
-        let latest_flush: u64 = job.latest_flush.into();
+        let latest_flush: u64 = self.latest_flush.into();
         let mov_latest_flush: u64 = opcode << 56 | latest_flush_regnum << 48 | latest_flush;
 
         let opcode = 36; //FLUSH_CACHE2
@@ -104,11 +121,11 @@ impl JobImpl for Job {
 
         let opcode = 1; // MOV48
         let cs_start_regnum = addr_reg;
-        let mov_cs_start: u64 = opcode << 56 | cs_start_regnum << 48 | job.stream_addr;
+        let mov_cs_start: u64 = opcode << 56 | cs_start_regnum << 48 | self.stream_addr;
 
         let opcode = 2; // MOV32
         let cs_size_regnum = val_reg;
-        let mov_cs_size: u64 = opcode << 56 | cs_size_regnum << 48 | u64::from(job.stream_size);
+        let mov_cs_size: u64 = opcode << 56 | cs_size_regnum << 48 | u64::from(self.stream_size);
 
         let opcode = 3;
         let wait0: u64 = opcode << 56 | (1 << 16); // WAIT(0)
@@ -118,7 +135,7 @@ impl JobImpl for Job {
 
         let opcode = 1; // MOV48
         let sync_addr_regnum = addr_reg;
-        let mov_sync_addr: u64 = opcode << 56 | sync_addr_regnum << 48 | job.sync_addr;
+        let mov_sync_addr: u64 = opcode << 56 | sync_addr_regnum << 48 | self.sync_addr;
 
         // Load the actual "1" constant into a register. SYNC_ADD cannot take
         // this as an immediate.
@@ -170,71 +187,49 @@ impl JobImpl for Job {
             instrs.push(0, GFP_KERNEL)?;
         }
 
-        let ringbuf_pos = job.group.with_locked_inner(|inner| {
-            let queue = inner.queues.get_mut(job.queue_idx).ok_or(EINVAL)?;
-            let input = queue.interfaces.read_input()?;
+        self.group.with_locked_inner(|inner| {
+            let queue = inner.queues.get_mut(self.queue_idx).ok_or(EINVAL)?;
 
-            let ringbuf_pos = RingBufferPosition {
-                start: input.insert,
-                end: input.insert + instrs.len() as u64,
-            };
+            if queue.doorbell_id.is_none() {
+                pr_err!("submit_to_hw: group has no CSG slot assigned, NoResources (queue_idx={}, csg_id={:?})\n",
+                        self.queue_idx, inner.csg_id);
+                return Ok(SubmitResult::NoResources(fence));
+            }
 
             queue.append_instrs(&instrs)?;
 
-            // Push the fence before kicking the queue.
-            queue
-                .in_flight_jobs
-                .push(job.done_fence.clone(), GFP_KERNEL)?;
+            // Claim the next sequence number for this job.
+            let seqno = queue.next_seqno.fetch_add(1, Ordering::Relaxed) + 1;
+
+            // Store the submit fence so it can be signaled when
+            // signal_submit_fences_up_to fires for this seqno in events.rs.
+            queue.add_pending_submit_fence(seqno, fence)?;
 
             queue.kick()?;
-            Ok(ringbuf_pos)
-        })?;
-
-        job.ringbuf_pos = Some(ringbuf_pos);
-
-        Ok(Some(kernel::dma_fence::Fence::from_fence(&job.done_fence)))
-    }
-
-    fn timed_out(job: &mut kernel::drm::sched::Job<Self>) -> kernel::drm::sched::Status {
-        let as_nr = job.group.vm.address_space();
-        pr_err!("Job timed out: queue={}, stream_addr={:#x}, stream_size={:#x}, AS={:?}, sync_addr={:#x}\n",
-            job.queue_idx, job.stream_addr, job.stream_size, as_nr, job.sync_addr);
-
-        // Dump ring buffer state for timeout diagnosis.
-        let _ = job.group.with_locked_inner(|inner| {
-            if let Some(queue) = inner.queues.get_mut(job.queue_idx) {
-                if let Ok(input) = queue.interfaces.read_input() {
-                    if let Ok(output) = queue.interfaces.read_output() {
-                        pr_err!("  ringbuf: insert={:#x}, extract={:#x}, extract_init={:#x}, active={}\n",
-                            input.insert, output.extract, input.extract_init, output.active);
-                    }
-                }
-                pr_err!("  doorbell_id={:?}\n", queue.doorbell_id);
-            }
-            Ok(())
-        });
-
-        kernel::drm::sched::Status::NoDevice
+            Ok(SubmitResult::Submitted)
+        })
     }
 }
 
-#[expect(dead_code)]
-struct RingBufferPosition {
-    start: u64,
-    end: u64,
-}
+/// Zero-sized handler that delegates to [`Job::submit_to_hw_with_fence`].
+pub(crate) struct TyrJobHandler;
 
-pub(crate) struct Fence;
+impl QueueOps for TyrJobHandler {
+    type Job = Job;
+    type FenceData = TyrJobFenceData;
 
-#[vtable]
-impl FenceOps for Fence {
-    const USE_64BIT_SEQNO: bool = true;
-
-    fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
-        c_str!("tyr")
-    }
-
-    fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
-        c_str!("tyr_fence")
+    fn submit(
+        &self,
+        job: &JobRef<'_, Job>,
+        fence: DriverDmaFence<TyrJobFenceData, Published>,
+        _wq: &DmaFenceWorkqueue,
+    ) -> Result<SubmitResult<TyrJobFenceData>> {
+        job.job.submit_to_hw_with_fence(fence)
     }
 }
+
+// SAFETY: Job contains Arc<Group> which is Send+Sync, and all other fields are
+// primitive types.
+unsafe impl Send for Job {}
+// SAFETY: See above.
+unsafe impl Sync for Job {}

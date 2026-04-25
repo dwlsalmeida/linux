@@ -44,6 +44,7 @@ impl Pool {
             tdev.mmu.as_arc_borrow(),
             tdev.iomem.as_arc_borrow(),
             kernel_va_range,
+            tdev.wq.clone(),
         )?;
 
         let index = self

@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0 or MIT
 
-use core::ops::Range;
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use kernel::{
-    c_str,
-    devres::Devres,
-    dma_fence::{
-        FenceContexts,
-        UserFence, //
+    dma_buf::dma_fence::{
+        DmaFenceWorkqueue,
+        DriverDmaFence,
+        Published, //
     },
     drm::{
         gem::BaseObject,
-        sched,
-        sched::{
-            Entity,
-            Scheduler, //
+        job_queue::{
+            JobQueue,
+            PipelineBuilder,
+            StageAdvance,
+            StageContext,
+            StageOps, //
         }, //
     },
     io::{
@@ -26,7 +30,8 @@ use kernel::{
         SZ_4K,
         SZ_64K, //
     },
-    sync::Arc, //
+    sync::Arc,
+    time::{msecs_to_jiffies, Jiffies}, //
 };
 
 use crate::{
@@ -54,14 +59,29 @@ use super::job;
 const JOB_TIMEOUT_MS: usize = 5000;
 pub(crate) const CSF_MAX_QUEUE_PRIO: u32 = 15;
 
-/// Represents a hardware executiion queue.
-pub(crate) struct Queue {
-    /// The DRM scheduler used for this queue.
-    #[expect(dead_code)]
-    scheduler: Scheduler<Job>,
+struct HwTimeoutStage {
+    timeout: Jiffies,
+}
 
-    /// The DRM entity used for this queue.
-    pub(super) entity: Entity<Job>,
+impl StageOps<job::TyrJobHandler> for HwTimeoutStage {
+    fn process(&self, ctx: &StageContext<'_, job::TyrJobHandler>) -> StageAdvance {
+        if ctx.submit_fence.is_signaled() {
+            return StageAdvance::Advance;
+        }
+        let elapsed = msecs_to_jiffies(ctx.stage_elapsed().as_millis().max(0) as u32);
+        if elapsed >= self.timeout {
+            pr_err!("Job {} timed out\n", ctx.counter);
+            return StageAdvance::TimedOut(ETIMEDOUT);
+        }
+        StageAdvance::WaitFor(self.timeout - elapsed)
+    }
+}
+
+/// Represents a hardware execution queue.
+pub(crate) struct Queue {
+    /// The JobQueue used to track dependencies and call us when a job is ready
+    /// to run.
+    pub(super) job_queue: JobQueue<job::TyrJobHandler>,
 
     /// A priority number, between 0 and 15.
     pub(crate) priority: u8,
@@ -83,16 +103,26 @@ pub(crate) struct Queue {
 
     pub(super) interfaces: Interfaces,
 
-    iomem: Arc<Devres<IoMem>>,
+    iomem: Arc<kernel::devres::Devres<IoMem>>,
 
-    pub(super) fence_ctx: FenceContexts,
+    /// Monotonically increasing sequence number counter. Each submitted job
+    /// claims the next value; `signal_submit_fences_up_to` uses it to match
+    /// completions reported by the firmware sync object.
+    pub(super) next_seqno: AtomicU64,
 
-    /// The in-flight jobs for this queue.
-    pub(super) in_flight_jobs: KVec<UserFence<job::Fence>>,
+    /// Submit fences waiting to be signaled when the corresponding sequence
+    /// number is reached.  Entries are appended in seqno order and consumed
+    /// (signaled) by `signal_submit_fences_up_to`.
+    pub(super) pending_submit_fences: KVec<(u64, DriverDmaFence<job::TyrJobFenceData, Published>)>,
 }
 
 impl Queue {
-    pub(crate) fn new(tdev: &TyrDrmDevice, queue_args: &QueueCreate, vm: Arc<Vm>) -> Result<Self> {
+    pub(crate) fn new(
+        tdev: &TyrDrmDevice,
+        queue_args: &QueueCreate,
+        vm: Arc<Vm>,
+        wq: Arc<DmaFenceWorkqueue>,
+    ) -> Result<Self> {
         // ugh..
         let queue_args = &queue_args.0;
 
@@ -114,18 +144,11 @@ impl Queue {
         }
 
         let priority = queue_args.priority;
-        let credit_limit = queue_args.ringbuf_size / core::mem::size_of::<u64>() as u32;
 
-        let scheduler = Scheduler::new(
-            tdev.as_ref(),
-            1,
-            credit_limit,
-            0,
-            JOB_TIMEOUT_MS,
-            c_str!("tyr-queue"),
-        )?;
-
-        let entity = Entity::new(&scheduler, sched::Priority::Kernel)?;
+        let pipeline = PipelineBuilder::new().add_stage(HwTimeoutStage {
+            timeout: msecs_to_jiffies(JOB_TIMEOUT_MS as u32),
+        })?;
+        let job_queue = JobQueue::new(job::TyrJobHandler, wq.clone(), wq, pipeline)?;
 
         let iomem = tdev.iomem.clone();
         let flags = VmMapFlags::from(VmFlag::Noexec) | VmMapFlags::from(VmFlag::Uncached);
@@ -146,19 +169,39 @@ impl Queue {
             output_offset: SZ_4K,
         };
 
-        let fence_ctx = FenceContexts::new(1, c_str!("tyr_fence"), None, 1)?;
-
         Ok(Queue {
-            scheduler,
-            entity,
+            job_queue,
             doorbell_id: None,
             priority,
             ringbuf,
             interfaces,
             iomem,
-            fence_ctx,
-            in_flight_jobs: KVec::new(),
+            next_seqno: AtomicU64::new(0),
+            pending_submit_fences: KVec::new(),
         })
+    }
+
+    /// Store a submit fence to be signaled when `seqno` is reached.
+    pub(super) fn add_pending_submit_fence(
+        &mut self,
+        seqno: u64,
+        fence: DriverDmaFence<job::TyrJobFenceData, Published>,
+    ) -> Result {
+        self.pending_submit_fences
+            .push((seqno, fence), GFP_KERNEL)
+            .map_err(|_| ENOMEM)
+    }
+
+    /// Signal and drain all pending submit fences with seqno <= `seqno`.
+    pub(super) fn signal_submit_fences_up_to(&mut self, seqno: u64, result: Result) {
+        while let Some(&(s, _)) = self.pending_submit_fences.first() {
+            if s > seqno {
+                break;
+            }
+            if let Ok((_, fence)) = self.pending_submit_fences.remove(0) {
+                fence.signal(result);
+            }
+        }
     }
 
     /// Append instructions to this queue for execution.

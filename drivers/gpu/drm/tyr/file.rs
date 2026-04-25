@@ -364,12 +364,12 @@ impl TyrDrmFileData {
         }
 
         // Push all VM bind jobs with dependencies and update reservation objects.
-        vm.with_prepared_vm_and_bind_entity(count as u32, |prepared_vm, entity| {
-            let finished_fences = ctx.add_deps_and_push_vm_bind_jobs(entity)?;
+        vm.with_prepared_vm_and_job_queue(count as u32, |mut locked_vm, job_queue| {
+            let finished_fences = ctx.add_deps_and_push_vm_bind_jobs(job_queue)?;
 
             for fence in &finished_fences {
-                prepared_vm.resv_add_fence(
-                    fence,
+                locked_vm.resv_add_fence(
+                    &**fence,
                     kernel::bindings::dma_resv_usage_DMA_RESV_USAGE_BOOKKEEP,
                     kernel::bindings::dma_resv_usage_DMA_RESV_USAGE_BOOKKEEP,
                 );

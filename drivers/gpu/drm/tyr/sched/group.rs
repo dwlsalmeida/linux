@@ -5,7 +5,7 @@ use core::sync::atomic::AtomicUsize;
 
 use kernel::{
     bits::genmask_checked_u32,
-    dma_fence::UserFence,
+    dma_buf::dma_fence::PublicDmaFence,
     drm::gem::BaseObject,
     io::Io,
     kvec,
@@ -15,6 +15,7 @@ use kernel::{
         Arc,
         Mutex, //
     },
+    types::ARef,
     xarray,
     xarray::XArray, //
 };
@@ -222,7 +223,7 @@ impl Group {
 
         let mut queues = kvec![];
         for i in 0..group_args.queues.count {
-            let queue = Queue::new(tdev, &queue_args[i as usize], vm.clone())?;
+            let queue = Queue::new(tdev, &queue_args[i as usize], vm.clone(), tdev.wq.clone())?;
             queues.push(queue, GFP_KERNEL)?;
         }
 
@@ -301,7 +302,7 @@ impl Group {
         syncs: KVec<SyncOp>,
         queue_submits: KVec<QueueSubmit>,
         file: &TyrDrmFile,
-    ) -> Result<KVec<UserFence<job::Fence>>> {
+    ) -> Result<KVec<ARef<PublicDmaFence>>> {
         if self.vm.address_space().is_none() {
             pr_err!("group_submit: invalid address space");
             return Err(EINVAL);
@@ -319,14 +320,14 @@ impl Group {
 
         let mut ctx = deps::Context::new(file);
 
-        let mut fences = KVec::with_capacity(queue_submits.len(), GFP_KERNEL)?;
+        let mut fences: KVec<ARef<PublicDmaFence>> = KVec::new();
 
         // Prepare the VM with enough slots for all submissions
         self.vm.with_prepared_vm(queue_submits.len() as u32, |mut locked_vm| {
             // Create all jobs and add them to the context
             self.with_locked_inner(|inner| {
                 for queue_submit in queue_submits.iter() {
-                    let queue = inner
+                    let _queue = inner
                         .queues
                         .get_mut(queue_submit.queue_index as usize)
                         .ok_or(EINVAL)?;
@@ -336,18 +337,9 @@ impl Group {
                         + u64::from(queue_submit.queue_index)
                             * core::mem::size_of::<syncs::SyncObj64b>() as u64;
 
-                    let fence: UserFence<_> = queue
-                        .fence_ctx
-                        .new_fence(0, crate::sched::job::Fence)?
-                        .into();
-
-                    let job =
-                        job::Job::create(*queue_submit, self.clone(), fence.clone(), sync_addr)?;
+                    let job = job::Job::create(*queue_submit, self.clone(), sync_addr)?;
 
                     ctx.add_job(job, internal_syncs.clone())?;
-
-                    // Store the fence to return later
-                    fences.push(fence, GFP_KERNEL)?;
                 }
                 Ok(())
             })?;
@@ -367,16 +359,17 @@ impl Group {
             for &queue_idx in queue_indices.iter() {
                 let finished_fences = self.with_locked_inner(|inner| {
                     let queue = inner.queues.get_mut(queue_idx).ok_or(EINVAL)?;
-                    ctx.add_deps_and_push_jobs(&mut queue.entity, queue_idx)
+                    ctx.add_deps_and_push_jobs(&queue.job_queue, queue_idx)
                 })?;
 
                 // Add the finished fences to the reservation objects
                 for fence in &finished_fences {
                     locked_vm.resv_add_fence(
-                        fence,
+                        &**fence,
                         kernel::bindings::dma_resv_usage_DMA_RESV_USAGE_BOOKKEEP,
                         kernel::bindings::dma_resv_usage_DMA_RESV_USAGE_BOOKKEEP,
                     );
+                    fences.push(fence.clone(), GFP_KERNEL)?;
                 }
             }
 

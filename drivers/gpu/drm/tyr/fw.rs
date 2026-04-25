@@ -15,6 +15,9 @@
 
 use kernel::{
     bits::genmask_u32,
+    c_str,
+    dma_buf::dma_fence::DmaFenceWorkqueue,
+    workqueue::WqFlags,
     devres::Devres,
     drm::{
         gem::BaseObject,
@@ -487,12 +490,18 @@ impl Firmware {
         let fw_kernel_va_end =
             (CSF_MCU_SHARED_REGION_START + CSF_MCU_SHARED_REGION_SIZE) as u64;
 
+        let fw_wq = Arc::new(
+            DmaFenceWorkqueue::new(c_str!("tyr-fw"), WqFlags::UNBOUND, 0)?,
+            GFP_KERNEL,
+        )?;
+
         let vm = Vm::new(
             pdev,
             ddev,
             mmu,
             iomem.as_arc_borrow(),
             fw_kernel_va_start..fw_kernel_va_end,
+            fw_wq,
         )?;
 
         let (fw, parsed_sections) = Self::load(pdev, &iomem, ddev)?;
