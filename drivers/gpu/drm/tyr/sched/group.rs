@@ -12,10 +12,10 @@ use kernel::{
     new_mutex,
     prelude::*,
     sync::{
+        aref::ARef,
         Arc,
         Mutex, //
     },
-    types::ARef,
     xarray,
     xarray::XArray, //
 };

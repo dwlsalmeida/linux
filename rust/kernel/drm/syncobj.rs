@@ -6,7 +6,14 @@
 
 use core::marker::PhantomData;
 
-use crate::{bindings, dma_buf::dma_fence::{FenceChain, PublicDmaFence}, drm, error::Result, prelude::*, types::ARef};
+use crate::{
+    bindings,
+    dma_buf::dma_fence::{FenceChain, PublicDmaFence},
+    drm,
+    error::Result,
+    prelude::*,
+    sync::aref::ARef,
+};
 
 use super::Driver;
 
