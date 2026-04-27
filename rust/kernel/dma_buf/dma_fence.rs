@@ -977,7 +977,7 @@ impl<T: ?Sized + WorkItem<ID>, const ID: u64> DmaFenceWork<T, ID> {
 ///
 /// ```ignore
 /// use kernel::sync::Arc;
-/// use kernel::dma_fence::{impl_has_dma_fence_work, DmaFenceWork};
+/// use kernel::dma_buf::dma_fence::{impl_has_dma_fence_work, DmaFenceWork};
 ///
 /// struct MyStruct {
 ///     work_field: DmaFenceWork<MyStruct>,

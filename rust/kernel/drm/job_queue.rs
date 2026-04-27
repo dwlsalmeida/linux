@@ -1293,7 +1293,7 @@ impl<T: QueueOps> Drop for CoalesceGuard<T> {
 /// The underlying [`XaEntry::Reserved`] lives in the XArray for the duration
 /// between `prepare()` and `commit()`.  Dropping a `PreparedJob` before
 /// `commit()` removes the `Reserved` entry from the XArray and kfrees it.
-/// Because [`dma_fence_init`](crate::dma_fence) was never called, no seqno
+/// Because [`dma_fence_init`](crate::dma_buf::dma_fence) was never called, no seqno
 /// was assigned and no fence ever existed — rollback produces no `ECANCELED`
 /// signal and leaves no hole in the seqno sequence.
 pub struct PreparedJob<T: QueueOps> {
