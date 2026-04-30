@@ -163,6 +163,18 @@ impl Group {
         self.queues.len()
     }
 
+    #[expect(dead_code)]
+    pub(super) fn read_syncobj(&self, queue_index: usize) -> Result<syncs::SyncObj64b> {
+        if queue_index >= self.queues.len() {
+            return Err(EINVAL);
+        }
+
+        syncs::SyncObj64b::read(
+            &self._syncobjs,
+            queue_index * core::mem::size_of::<syncs::SyncObj64b>(),
+        )
+    }
+
     pub(super) fn submit(&self, syncs: KVec<SyncOp>, queue_submits: KVec<QueueSubmit>) -> Result {
         struct QueuedStream {
             queue_index: usize,
