@@ -180,7 +180,12 @@ impl Group {
         syncs::SyncObj64b::write(&self._syncobjs, self.syncobj_offset(queue_index)?, value)
     }
 
-    pub(super) fn submit(&self, syncs: KVec<SyncOp>, queue_submits: KVec<QueueSubmit>) -> Result {
+    pub(crate) fn submit(
+        &self,
+        syncs: KVec<SyncOp>,
+        queue_submits: KVec<QueueSubmit>,
+        _file: &TyrDrmFile,
+    ) -> Result {
         struct QueuedStream {
             queue_index: usize,
             stream: KVec<u8>,

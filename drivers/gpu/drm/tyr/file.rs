@@ -473,10 +473,9 @@ impl TyrDrmFileData {
             queue_submits.push(queue.capture()?, GFP_KERNEL)?;
         }
 
-        ddev.with_locked_scheduler(|sched| {
-            sched.bind(ddev, group.clone())?;
-            sched.submit(syncs, group, queue_submits, file)
-        })?;
+
+        ddev.with_locked_scheduler(|sched| sched.bind(ddev, group.clone()))?;
+        group.submit(syncs, queue_submits, file)?;
 
         Ok(0)
     }

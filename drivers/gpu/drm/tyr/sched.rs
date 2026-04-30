@@ -9,11 +9,6 @@ use kernel::{
 
 use crate::{
 	driver::TyrDrmDevice,
-	file::{
-		QueueSubmit,
-		SyncOp,
-		TyrDrmFile,
-	},
 };
 
 use group::Group;
@@ -148,13 +143,4 @@ impl Scheduler {
 		Ok(())
 	}
 
-	pub(crate) fn submit(
-		&mut self,
-		syncs: KVec<SyncOp>,
-		group: Arc<Group>,
-		queue_submits: KVec<QueueSubmit>,
-		_file: &TyrDrmFile,
-	) -> Result {
-		group.submit(syncs, queue_submits)
-	}
 }
