@@ -163,16 +163,21 @@ impl Group {
         self.queues.len()
     }
 
-    #[expect(dead_code)]
-    pub(super) fn read_syncobj(&self, queue_index: usize) -> Result<syncs::SyncObj64b> {
+    fn syncobj_offset(&self, queue_index: usize) -> Result<usize> {
         if queue_index >= self.queues.len() {
             return Err(EINVAL);
         }
 
-        syncs::SyncObj64b::read(
-            &self._syncobjs,
-            queue_index * core::mem::size_of::<syncs::SyncObj64b>(),
-        )
+        Ok(queue_index * core::mem::size_of::<syncs::SyncObj64b>())
+    }
+
+    #[expect(dead_code)]
+    pub(super) fn read_syncobj(&self, queue_index: usize) -> Result<syncs::SyncObj64b> {
+        syncs::SyncObj64b::read(&self._syncobjs, self.syncobj_offset(queue_index)?)
+    }
+
+    fn write_syncobj(&self, queue_index: usize, value: syncs::SyncObj64b) -> Result {
+        syncs::SyncObj64b::write(&self._syncobjs, self.syncobj_offset(queue_index)?, value)
     }
 
     pub(super) fn submit(&self, syncs: KVec<SyncOp>, queue_submits: KVec<QueueSubmit>) -> Result {
@@ -220,6 +225,18 @@ impl Group {
         for queued_stream in queued_streams.iter() {
             let queue = self.queues.get(queued_stream.queue_index).ok_or(EINVAL)?;
             queue.append_instrs(&queued_stream.stream)?;
+        }
+
+        for queued_stream in queued_streams.iter() {
+            let queue = self.queues.get(queued_stream.queue_index).ok_or(EINVAL)?;
+            self.write_syncobj(
+                queued_stream.queue_index,
+                syncs::SyncObj64b {
+                    seqno: queue.claim_seqno(),
+                    status: 0,
+                    pad: 0,
+                },
+            )?;
         }
 
         for queued_stream in queued_streams.iter() {
