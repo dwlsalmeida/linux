@@ -465,9 +465,9 @@ impl TyrDrmFileData {
             .reader();
 
             for _ in 0..queue.0.syncs.count {
-                let sync: SyncOp = sync_reader.read()?;
+                let sync: RawSyncOp = sync_reader.read()?;
                 sync.validate()?;
-                syncs.push(sync, GFP_KERNEL)?;
+                syncs.push(sync.capture()?, GFP_KERNEL)?;
             }
 
             queue_submits.push(queue.capture()?, GFP_KERNEL)?;
@@ -714,12 +714,12 @@ impl QueueSubmit {
 }
 
 #[repr(transparent)]
-pub(crate) struct SyncOp(uapi::drm_panthor_sync_op);
+struct RawSyncOp(uapi::drm_panthor_sync_op);
 
 // SAFETY: this struct is safe to be transmuted from a byte slice.
-unsafe impl FromBytes for SyncOp {}
+unsafe impl FromBytes for RawSyncOp {}
 
-impl SyncOp {
+impl RawSyncOp {
     fn validate(&self) -> Result {
         let valid_flags = (uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_SIGNAL
             | uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_WAIT
@@ -749,4 +749,48 @@ impl SyncOp {
 
         Ok(())
     }
+
+    fn capture(self) -> Result<SyncOp> {
+        let handle_type = self.0.flags
+            & uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK as u32;
+
+        let ty = if self.0.flags
+            & uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_SIGNAL as u32
+            != 0
+        {
+            SyncOpType::Signal
+        } else {
+            SyncOpType::Wait
+        };
+
+        let handle = if handle_type
+            == uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ as u32
+        {
+            SyncHandle::Timeline {
+                handle: self.0.handle,
+                timeline_value: self.0.timeline_value,
+            }
+        } else {
+            SyncHandle::Binary {
+                handle: self.0.handle,
+            }
+        };
+
+        Ok(SyncOp { ty, handle })
+    }
+}
+
+pub(crate) enum SyncOpType {
+    Wait,
+    Signal,
+}
+
+pub(crate) enum SyncHandle {
+    Binary { handle: u32 },
+    Timeline { handle: u32, timeline_value: u64 },
+}
+
+pub(crate) struct SyncOp {
+    pub(crate) ty: SyncOpType,
+    pub(crate) handle: SyncHandle,
 }
