@@ -740,6 +740,13 @@ impl SyncOp {
             return Err(EINVAL);
         }
 
+		if handle_type
+			== uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ as u32
+			&& self.0.timeline_value != 0
+		{
+			return Err(EINVAL);
+		}
+
         Ok(())
     }
 }
