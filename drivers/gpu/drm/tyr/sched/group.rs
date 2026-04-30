@@ -8,17 +8,23 @@ use core::sync::atomic::{
 
 use kernel::{
     alloc::KVec,
+    drm::syncobj::SyncObj,
     prelude::*,
     sync::Arc,
     uapi,
 };
 
 use crate::{
-    driver::TyrDrmDevice,
+    driver::{
+        TyrDrmDevice,
+        TyrDrmDriver,
+    },
     file::{
         QueueCreate,
         QueueSubmit,
+        SyncHandle,
         SyncOp,
+        SyncOpType,
         TyrDrmFile,
     },
     gem,
@@ -184,15 +190,30 @@ impl Group {
         &self,
         syncs: KVec<SyncOp>,
         queue_submits: KVec<QueueSubmit>,
-        _file: &TyrDrmFile,
+        file: &TyrDrmFile,
     ) -> Result {
         struct QueuedStream {
             queue_index: usize,
             stream: KVec<u8>,
         }
 
-        if !syncs.is_empty() {
-            return Err(ENOTSUPP);
+        for sync in syncs.iter() {
+            match &sync.ty {
+                SyncOpType::Signal => return Err(ENOTSUPP),
+                SyncOpType::Wait => {}
+            }
+
+            let (handle, point) = match &sync.handle {
+                SyncHandle::Binary { handle } => (*handle, 0),
+                SyncHandle::Timeline {
+                    handle,
+                    timeline_value,
+                } => (*handle, *timeline_value),
+            };
+
+            let fence = SyncObj::<TyrDrmDriver>::find_fence(file, handle, point, 0)?
+                .ok_or(EINVAL)?;
+            fence.wait()?;
         }
 
         let mut queued_streams: KVec<QueuedStream> = KVec::new();
