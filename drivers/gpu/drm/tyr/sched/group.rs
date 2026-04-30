@@ -8,8 +8,6 @@ use core::sync::atomic::{
 
 use kernel::{
     alloc::KVec,
-    drm::gem::BaseObject,
-    io::Io,
     prelude::*,
     sync::Arc,
     uapi,
@@ -103,10 +101,17 @@ impl Group {
         let flags = VmMapFlags::from(VmFlag::Noexec) | VmMapFlags::from(VmFlag::Uncached);
         let syncobjs = gem::new_kernel_object(ddev, &vm, num_syncs, flags)?;
 
-        let vmap = syncobjs.vmap();
-        let size = vmap.owner().size();
-        // SAFETY: `vmap` owns a valid writable mapping for `size` bytes.
-        unsafe { core::ptr::write_bytes(vmap.addr() as *mut u8, 0, size) };
+        for queue_index in 0..group_args.queues.count as usize {
+            syncs::SyncObj64b::write(
+                &syncobjs,
+                queue_index * core::mem::size_of::<syncs::SyncObj64b>(),
+                syncs::SyncObj64b {
+                    seqno: 0,
+                    status: 0,
+                    pad: 0,
+                },
+            )?;
+        }
 
         let mut queues = KVec::new();
 
