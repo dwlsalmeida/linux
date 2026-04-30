@@ -789,7 +789,28 @@ pub(crate) enum SyncHandle {
     Timeline { handle: u32, timeline_value: u64 },
 }
 
+impl SyncHandle {
+    pub(crate) fn handle(&self) -> u32 {
+        match self {
+            Self::Binary { handle } | Self::Timeline { handle, .. } => *handle,
+        }
+    }
+
+    pub(crate) fn timeline_value(&self) -> u64 {
+        match self {
+            Self::Binary { .. } => 0,
+            Self::Timeline { timeline_value, .. } => *timeline_value,
+        }
+    }
+}
+
 pub(crate) struct SyncOp {
     pub(crate) ty: SyncOpType,
     pub(crate) handle: SyncHandle,
+}
+
+impl SyncOp {
+    pub(crate) fn is_signal(&self) -> bool {
+        matches!(self.ty, SyncOpType::Signal)
+    }
 }

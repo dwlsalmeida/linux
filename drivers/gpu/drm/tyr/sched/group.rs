@@ -197,21 +197,17 @@ impl Group {
             stream: KVec<u8>,
         }
 
+        if syncs.iter().any(SyncOp::is_signal) {
+            return Err(ENOTSUPP);
+        }
+
         for sync in syncs.iter() {
-            match &sync.ty {
-                SyncOpType::Signal => return Err(ENOTSUPP),
-                SyncOpType::Wait => {}
-            }
-
-            let (handle, point) = match &sync.handle {
-                SyncHandle::Binary { handle } => (*handle, 0),
-                SyncHandle::Timeline {
-                    handle,
-                    timeline_value,
-                } => (*handle, *timeline_value),
-            };
-
-            let fence = SyncObj::<TyrDrmDriver>::find_fence(file, handle, point, 0)?
+            let fence = SyncObj::<TyrDrmDriver>::find_fence(
+                file,
+                sync.handle.handle(),
+                sync.handle.timeline_value(),
+                0,
+            )?
                 .ok_or(EINVAL)?;
             fence.wait()?;
         }
