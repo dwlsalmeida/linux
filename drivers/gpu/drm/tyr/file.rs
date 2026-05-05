@@ -34,7 +34,10 @@ use crate::{
         join_u64,
         read_u64_no_tearing,
     },
-    sched::group,
+    sched::{
+        deps::SyncOp,
+        group,
+    },
     vm::{
         self,
         VmMapFlags,
@@ -466,7 +469,6 @@ impl TyrDrmFileData {
 
             for _ in 0..queue.0.syncs.count {
                 let sync: RawSyncOp = sync_reader.read()?;
-                sync.validate()?;
                 syncs.push(sync.capture()?, GFP_KERNEL)?;
             }
 
@@ -719,98 +721,8 @@ struct RawSyncOp(uapi::drm_panthor_sync_op);
 unsafe impl FromBytes for RawSyncOp {}
 
 impl RawSyncOp {
-    fn validate(&self) -> Result {
-        let valid_flags = (uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_SIGNAL
-            | uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_WAIT
-            | uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK)
-            as u32;
-
-        if self.0.flags & !valid_flags != 0 {
-            return Err(EINVAL);
-        }
-
-        let handle_type = self.0.flags
-            & uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK as u32;
-
-        if handle_type != uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ as u32
-            && handle_type
-                != uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ as u32
-        {
-            return Err(EINVAL);
-        }
-
-		if handle_type
-			== uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ as u32
-			&& self.0.timeline_value != 0
-		{
-			return Err(EINVAL);
-		}
-
-        Ok(())
-    }
-
     fn capture(self) -> Result<SyncOp> {
-        let handle_type = self.0.flags
-            & uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK as u32;
-
-        let ty = if self.0.flags
-            & uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_SIGNAL as u32
-            != 0
-        {
-            SyncOpType::Signal
-        } else {
-            SyncOpType::Wait
-        };
-
-        let handle = if handle_type
-            == uapi::drm_panthor_sync_op_flags_DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ as u32
-        {
-            SyncHandle::Timeline {
-                handle: self.0.handle,
-                timeline_value: self.0.timeline_value,
-            }
-        } else {
-            SyncHandle::Binary {
-                handle: self.0.handle,
-            }
-        };
-
-        Ok(SyncOp { ty, handle })
+        SyncOp::try_from(&self.0)
     }
 }
 
-pub(crate) enum SyncOpType {
-    Wait,
-    Signal,
-}
-
-pub(crate) enum SyncHandle {
-    Binary { handle: u32 },
-    Timeline { handle: u32, timeline_value: u64 },
-}
-
-impl SyncHandle {
-    pub(crate) fn handle(&self) -> u32 {
-        match self {
-            Self::Binary { handle } | Self::Timeline { handle, .. } => *handle,
-        }
-    }
-
-    pub(crate) fn timeline_value(&self) -> u64 {
-        match self {
-            Self::Binary { .. } => 0,
-            Self::Timeline { timeline_value, .. } => *timeline_value,
-        }
-    }
-}
-
-pub(crate) struct SyncOp {
-    pub(crate) ty: SyncOpType,
-    pub(crate) handle: SyncHandle,
-}
-
-impl SyncOp {
-    pub(crate) fn is_signal(&self) -> bool {
-        matches!(self.ty, SyncOpType::Signal)
-    }
-}

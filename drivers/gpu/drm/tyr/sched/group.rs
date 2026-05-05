@@ -22,9 +22,6 @@ use crate::{
     file::{
         QueueCreate,
         QueueSubmit,
-        SyncHandle,
-        SyncOp,
-        SyncOpType,
         TyrDrmFile,
     },
     gem,
@@ -37,6 +34,7 @@ use crate::{
 };
 
 use super::{
+    deps::SyncOp,
     queue::Queue,
     syncs,
 };
