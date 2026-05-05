@@ -8,7 +8,6 @@ use core::sync::atomic::{
 
 use kernel::{
     alloc::KVec,
-    drm::syncobj::SyncObj,
     prelude::*,
     sync::Arc,
     uapi,
@@ -17,7 +16,6 @@ use kernel::{
 use crate::{
     driver::{
         TyrDrmDevice,
-        TyrDrmDriver,
     },
     file::{
         QueueCreate,
@@ -34,7 +32,10 @@ use crate::{
 };
 
 use super::{
-    deps::SyncOp,
+    deps::{
+        self,
+        SyncOp,
+    },
     queue::Queue,
     syncs,
 };
@@ -195,20 +196,7 @@ impl Group {
             stream: KVec<u8>,
         }
 
-        if syncs.iter().any(SyncOp::is_signal) {
-            return Err(ENOTSUPP);
-        }
-
-        for sync in syncs.iter() {
-            let fence = SyncObj::<TyrDrmDriver>::find_fence(
-                file,
-                sync.handle.handle(),
-                sync.handle.timeline_value(),
-                0,
-            )?
-                .ok_or(EINVAL)?;
-            fence.wait()?;
-        }
+        deps::wait_for_syncops(file, &syncs)?;
 
         let mut queued_streams: KVec<QueuedStream> = KVec::new();
 

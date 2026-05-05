@@ -7,8 +7,14 @@
 //! UAPI parsing layer.
 
 use kernel::{
+	drm::syncobj::SyncObj,
 	prelude::*,
 	uapi,
+};
+
+use crate::{
+	driver::TyrDrmDriver,
+	file::TyrDrmFile,
 };
 
 #[repr(i32)]
@@ -102,4 +108,23 @@ impl TryFrom<&uapi::drm_panthor_sync_op> for SyncOp {
 
 		Ok(Self { ty, handle })
 	}
+}
+
+pub(crate) fn wait_for_syncops(file: &TyrDrmFile, syncops: &[SyncOp]) -> Result {
+	if syncops.iter().any(SyncOp::is_signal) {
+		return Err(ENOTSUPP);
+	}
+
+	for sync in syncops.iter() {
+		let fence = SyncObj::<TyrDrmDriver>::find_fence(
+			file,
+			sync.handle.handle(),
+			sync.handle.timeline_value(),
+			0,
+		)?
+		.ok_or(EINVAL)?;
+		fence.wait()?;
+	}
+
+	Ok(())
 }
